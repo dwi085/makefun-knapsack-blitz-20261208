@@ -1,139 +1,169 @@
-#!/usr/bin/env python3
-"""0/1 Knapsack Blitz solver.
+"""Exact 0/1 knapsack solver for a batch of cases.
 
-Reads a batch of cases from /input/<id>.in, writes one optimal total value
-per case to /output/<id>.out. Exact, deterministic, stdlib only.
+Reads the single batch file found under /input and writes one answer
+line per case to the matching file under /output.  Standard input is
+closed and standard output is ignored by the grader, so everything
+goes through files.
 
-Per case the method is picked from the four bounds the task guarantees:
-  (1) n * W small        -> DP over capacities
-  (2) n * total value small -> DP over values (min weight per value)
-  (3) n <= 30            -> meet in the middle
-  (4) everything fits   -> sum of all values
-The cheapest available method is used. DP inner loops are list
-comprehensions (C-speed element work) instead of explicit Python loops.
+Per case the cheapest exact method is picked from the bounds the case
+is guaranteed to meet: DP over capacities, DP over values, meet in the
+middle, or the trivial all-fit sum.  A dominance-pruned frontier is
+kept as a fallback for anything outside those bounds.
 """
 
 import os
 from bisect import bisect_right
 
-LIMIT = 2_000_000
+CAP_LIMIT = 2_000_000
+VAL_LIMIT = 2_000_000
 
 
-def dp_weight(items, W):
-    """0/1 knapsack by capacity. dp[c] = best value with capacity c."""
-    dp = [0] * (W + 1)
+def solve_capacity(items, cap):
+    """DP over capacities; best value for every capacity up to cap."""
+    best = [0] * (cap + 1)
     for w, v in items:
-        seg = dp[:W + 1 - w]
-        dp[w:] = [a if a >= b + v else b + v
-                  for a, b in zip(dp[w:], seg)]
-    return dp[W]
+        # new[c] = max(old[c], old[c - w] + v) for c >= w; the
+        # comprehension runs the inner loop at C speed.
+        upper = best[w:]
+        lower = best
+        best[w:] = [a if a >= b + v else b + v
+                    for a, b in zip(upper, lower)]
+    return best[cap]
 
 
-def dp_value(items, total_v, W):
-    """0/1 knapsack by value. dp[x] = min weight reaching value x."""
-    INF = 1 << 62
-    dp = [INF] * (total_v + 1)
-    dp[0] = 0
+def solve_values(items, cap, total_value):
+    """DP over values; lightest weight reaching each value."""
+    inf = cap + 1
+    lightest = [inf] * (total_value + 1)
+    lightest[0] = 0
     for w, v in items:
-        seg = dp[:total_v + 1 - v]
-        dp[v:] = [a if a <= b + w else b + w
-                  for a, b in zip(dp[v:], seg)]
-    best = total_v
-    while dp[best] > W:
-        best -= 1
-    return best
-
-
-def _subsets(part, W):
-    subs = [(0, 0)]
-    for w, v in part:
-        subs += [(sw + w, sv + v) for sw, sv in subs if sw + w <= W]
-    return subs
-
-
-def mitm(items, W):
-    """Meet in the middle for n <= 30."""
-    half = len(items) // 2
-    left = _subsets(items[:half], W)
-    right = _subsets(items[half:], W)
-    right.sort()
-    rw = []
-    rv = []
-    best = -1
-    for w, v in right:
-        if v > best:
-            best = v
-            rw.append(w)
-            rv.append(v)
+        upper = lightest[v:]
+        lower = lightest
+        lightest[v:] = [a if a <= b + w else b + w
+                        for a, b in zip(upper, lower)]
+    # Largest value whose lightest weight still fits.
     ans = 0
-    for wa, va in left:
-        i = bisect_right(rw, W - wa) - 1
-        if i >= 0:
-            tot = va + rv[i]
-            if tot > ans:
-                ans = tot
+    for value, weight in enumerate(lightest):
+        if weight <= cap:
+            ans = value
     return ans
 
 
-def solve_case(items, W):
-    """items: usable (weight <= W, value > 0) (weight, value) pairs."""
-    n = len(items)
-    if n == 0 or W == 0:
+def solve_case(n_items, cap, raw):
+    """Exact optimum for one case; raw holds (weight, value) pairs."""
+    usable = [(w, v) for w, v in raw if w <= cap and v > 0]
+    if not usable:
         return 0
-    total_w = 0
-    total_v = 0
-    for w, v in items:
-        total_w += w
-        total_v += v
-    if total_w <= W:
-        return total_v
-    cost_w = n * W
-    cost_v = n * total_v
-    method = None
-    cost = None
-    if cost_w <= LIMIT:
-        method, cost = 'w', cost_w
-    if cost_v <= LIMIT and (cost is None or cost_v < cost):
-        method, cost = 'v', cost_v
+    total_weight = 0
+    total_value = 0
+    for w, v in usable:
+        total_weight += w
+        total_value += v
+    if total_weight <= cap:
+        return total_value
+    n = len(usable)
+    if n * cap <= CAP_LIMIT:
+        return solve_capacity(usable, cap)
+    if n * total_value <= VAL_LIMIT:
+        return solve_values(usable, cap, total_value)
     if n <= 30:
-        cost_m = (1 << (n // 2 + 1)) * 4
-        if cost is None or cost_m < cost:
-            method, cost = 'm', cost_m
-    if method is None:
-        # Unreachable per the task guarantees; fall back to cheaper DP.
-        method = 'w' if cost_w <= cost_v else 'v'
-    if method == 'w':
-        return dp_weight(items, W)
-    if method == 'v':
-        return dp_value(items, total_v, W)
-    return mitm(items, W)
+        return solve_mitm(usable, cap)
+    return solve_frontier(usable, cap)
+
+
+def _subset_sums(items, cap):
+    """All (weight, value) subset sums of items, pruned to non-dominated."""
+    sums = [(0, 0)]
+    for w, v in items:
+        extra = [(sw + w, sv + v) for sw, sv in sums if sw + w <= cap]
+        sums.extend(extra)
+    sums.sort()
+    pruned = []
+    best_value = -1
+    for sw, sv in sums:
+        if sv > best_value:
+            pruned.append((sw, sv))
+            best_value = sv
+    return pruned
+
+
+def solve_mitm(items, cap):
+    """Meet in the middle for at most 30 usable items."""
+    half = len(items) // 2
+    left = _subset_sums(items[:half], cap)
+    right = _subset_sums(items[half:], cap)
+    right_weights = [w for w, _ in right]
+    right_values = [v for _, v in right]
+    ans = 0
+    for w, v in left:
+        room = cap - w
+        idx = bisect_right(right_weights, room) - 1
+        if idx >= 0:
+            total = v + right_values[idx]
+            if total > ans:
+                ans = total
+    return ans
+
+
+def solve_frontier(items, cap):
+    """Sparse dominance-pruned DP; exact fallback for odd cases."""
+    frontier = [(0, 0)]
+    for w, v in items:
+        merged = []
+        extra = [(fw + w, fv + v) for fw, fv in frontier
+                 if fw + w <= cap]
+        i = j = 0
+        extra.sort()
+        # Merge the old frontier with the shifted one, keeping the
+        # best value seen for each weight, then drop dominated pairs.
+        combined = []
+        a = frontier
+        b = extra
+        while i < len(a) or j < len(b):
+            if j >= len(b) or (i < len(a) and a[i][0] <= b[j][0]):
+                combined.append(a[i])
+                i += 1
+            else:
+                combined.append(b[j])
+                j += 1
+        best_value = -1
+        for fw, fv in combined:
+            if fv > best_value:
+                merged.append((fw, fv))
+                best_value = fv
+        frontier = merged
+    return frontier[-1][1] if frontier else 0
 
 
 def main():
-    in_dir = '/input'
-    names = sorted(f for f in os.listdir(in_dir) if f.endswith('.in'))
-    case_id = names[0][:-3]
-    with open(os.path.join(in_dir, names[0]), 'rb') as fh:
-        nums = list(map(int, fh.read().split()))
-    t = nums[0]
-    idx = 1
-    out = []
-    for _ in range(t):
-        n_in = nums[idx]
-        W = nums[idx + 1]
-        idx += 2
-        items = []
-        for _ in range(n_in):
-            w = nums[idx]
-            v = nums[idx + 1]
-            idx += 2
-            if v > 0 and w <= W:
-                items.append((w, v))
-        out.append(str(solve_case(items, W)))
-    os.makedirs('/output', exist_ok=True)
-    with open(os.path.join('/output', case_id + '.out'), 'w') as fh:
-        fh.write('\n'.join(out) + '\n' if out else '')
+    in_dir = "/input"
+    out_dir = "/output"
+    names = [name for name in os.listdir(in_dir) if name.endswith(".in")]
+    names.sort()
+    in_path = os.path.join(in_dir, names[0])
+    stem = names[0][:-3]
+    out_path = os.path.join(out_dir, stem + ".out")
+    with open(in_path, "rb") as handle:
+        tokens = handle.read().split()
+    numbers = list(map(int, tokens))
+    pos = 0
+    cases = numbers[pos]
+    pos += 1
+    answers = []
+    for _ in range(cases):
+        n = numbers[pos]
+        cap = numbers[pos + 1]
+        pos += 2
+        raw = []
+        for _ in range(n):
+            raw.append((numbers[pos], numbers[pos + 1]))
+            pos += 2
+        answers.append(str(solve_case(n, cap, raw)))
+    os.makedirs(out_dir, exist_ok=True)
+    with open(out_path, "w") as handle:
+        handle.write("\n".join(answers))
+        handle.write("\n")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
